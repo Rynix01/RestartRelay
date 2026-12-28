@@ -1,0 +1,11 @@
+# Modern forwarding secret is read from config/paper-global.yml by default.
+secret: ""
+expiry-minutes: 30
+hide-messages: true
+restore-views: true
+# Only menu-only commands with no arguments. Example [market, shop]
+allowed-menus: []
+# Direct inventory access. Leave disabled on protected or claim-based servers.
+restore-containers: false
+# Enable only if your join policy permits returning to saved locations.
+force-location: false

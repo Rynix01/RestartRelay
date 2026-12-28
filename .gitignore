@@ -1,0 +1,8 @@
+qa/b/
+qa/v/
+qa/*.log
+qa/*.cmds
+qa/node_modules/
+qa/package*.json
+**/__pycache__/
+dist/

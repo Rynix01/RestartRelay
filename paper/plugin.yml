@@ -1,0 +1,7 @@
+name: RestartRelay
+version: '1.0.0'
+main: net.rynix.relay.ResumePlugin
+description: Restore sessions after planned Velocity maintenance
+author: Rynix
+api-version: '1.21.11'
+folia-supported: true
