@@ -1,1 +1,1 @@
-{"id":"restartrelay","name":"RestartRelay","version":"1.0.0","authors":["Rynix"],"main":"net.rynix.relay.Relay","dependencies":[]}
+{"id":"restartrelay","name":"RestartRelay","version":"1.0.1","authors":["Rynix"],"main":"net.rynix.relay.Relay","dependencies":[]}

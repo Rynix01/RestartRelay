@@ -28,13 +28,16 @@ import static java.nio.charset.StandardCharsets.UTF_8;
 
 public final class Relay implements SimpleCommand {
     private static final MinecraftChannelIdentifier CHANNEL = MinecraftChannelIdentifier.from("restartrelay:hold");
+    // Login windows, resource packs and codes of conduct keep a healthy connection in configuration while
+    // the player reads or types. Dead backends are already covered by Velocity's own connect and read timeouts.
+    private static final int RETURN_SECONDS=180;
     private final ProxyServer proxy;
     private final Logger log;
     private final Path dir;
     private final Properties config = new Properties();
     private final Map<String,Run> runs = new ConcurrentHashMap<>();
     private Field nbt;
-    private int timeout, batch, threshold;
+    private int timeout, batch, threshold, preparations;
     private String lang;
 
     @Inject public Relay(ProxyServer proxy, Logger log, @DataDirectory Path dir) {
@@ -54,6 +57,7 @@ public final class Relay implements SimpleCommand {
         lang=config.getProperty("language").equalsIgnoreCase("tr")?"tr":"en";
         timeout=number("timeout-seconds",30,1800);
         batch=number("returns-per-second",1,100);
+        preparations=number("preparations-per-second",1,100);
         threshold=number("ready-pings",0,60);
         nbt=DialogShowPacket.class.getDeclaredField("nbt");
         nbt.setAccessible(true);
@@ -66,7 +70,13 @@ public final class Relay implements SimpleCommand {
         log.info("RestartRelay ready | /restartrelay status");
     }
     private int number(String key,int low,int high) {
-        return Math.clamp(Integer.parseInt(config.getProperty(key).trim()),low,high);
+        try {
+            return Math.clamp(Integer.parseInt(config.getProperty(key).trim()),low,high);
+        } catch (NumberFormatException ex) {
+            int fallback=switch(key) { case "timeout-seconds" -> 900; case "returns-per-second" -> 10; case "preparations-per-second" -> 40; default -> 0; };
+            log.warn("Invalid {}. Using {}",key,fallback);
+            return fallback;
+        }
     }
     private String msg(String key,String server) {
         return config.getProperty(key+"."+lang).replace("{server}",server);
@@ -74,19 +84,23 @@ public final class Relay implements SimpleCommand {
     private String local(String en,String tr) { return lang.equals("tr")?tr:en; }
     private static String name(RegisteredServer server) { return server.getServerInfo().getName(); }
 
+    private record Request(byte[] data,long sent) {}
     private static final class Run {
         final RegisteredServer server;
         final long start=System.nanoTime();
-        final Map<Player,byte[]> pending=new ConcurrentHashMap<>();
+        final Queue<Player> queued=new ConcurrentLinkedQueue<>();
+        final Set<Player> seen=ConcurrentHashMap.newKeySet();
+        final Map<Player,Request> pending=new ConcurrentHashMap<>();
         final Set<ConnectedPlayer> switching=ConcurrentHashMap.newKeySet();
         final Queue<ConnectedPlayer> waiting=new ConcurrentLinkedQueue<>();
+        final Set<ConnectedPlayer> connecting=ConcurrentHashMap.newKeySet();
         volatile boolean offline, returning, pinging;
-        volatile int healthy;
+        volatile int healthy, silent;
         int failed, refreshTicks;
         Run(RegisteredServer server) { this.server=server; }
         long seconds() { return TimeUnit.NANOSECONDS.toSeconds(System.nanoTime()-start); }
         String status() {
-            return name(server)+" | "+seconds()+"s | pending="+(pending.size()+switching.size())+
+            return name(server)+" | "+seconds()+"s | pending="+(queued.size()+pending.size()+switching.size()+connecting.size())+
                 " waiting="+waiting.size()+" failed="+failed+" backend="+server.getPlayersConnected().size()+
                 " | "+(returning?"RETURNING":offline?"RESTART "+healthy:"HOLD");
         }
@@ -115,7 +129,7 @@ public final class Relay implements SimpleCommand {
             if (run!=null) { source.sendMessage(Component.text(run.status())); return; }
             Run r=new Run(server);
             runs.put(id,r);
-            for (Player p:server.getPlayersConnected()) prepare(r,p);
+            prepareBatch(r);
             log.info("Started by {} | {}",source,r.status());
             source.sendMessage(Component.text(local("Check /rr status before stopping ","Durdurmadan önce /rr status ile kontrol edin: ")+id));
         } else if (run==null) {
@@ -128,24 +142,42 @@ public final class Relay implements SimpleCommand {
     }
 
     @Subscribe public void guard(ServerPreConnectEvent e) {
-        Run r=runs.get(name(e.getOriginalServer()));
+        var target=e.getResult().getServer().orElse(null);
+        if (target==null) return;
+        Run r=runs.get(name(target));
         if (r!=null && !r.returning) {
             e.setResult(ServerPreConnectEvent.ServerResult.denied());
-            e.getPlayer().sendMessage(Component.text(msg("wait",name(r.server))));
+            Component reason=Component.text(msg("closed",name(r.server)));
+            Player player=e.getPlayer();
+            // An initial connection has no backend to fall back to after a denial.
+            if (player.getCurrentServer().isEmpty() && !r.waiting.contains(player) && !r.switching.contains(player))
+                player.disconnect(reason);
+            else player.sendMessage(reason);
+        }
+    }
+    private void prepareBatch(Run r) {
+        // A login already past the guard when maintenance starts reaches the backend a moment later.
+        for (Player p:r.server.getPlayersConnected()) if (r.seen.add(p)) r.queued.add(p);
+        // Bound both the number sent per tick and the total unacknowledged work.
+        int slots=Math.min(preparations,2*preparations-r.pending.size()-r.switching.size());
+        for (int i=0;i<slots;i++) {
+            Player p=r.queued.poll();
+            if (p==null) break;
+            if (p.isActive()) prepare(r,p);
         }
     }
     private void prepare(Run r,Player p) {
         try {
             if (p.getProtocolVersion().getProtocol()<774) { r.failed++; return; }
             var connection=p.getCurrentServer().orElseThrow();
-            if (!connection.getServer().equals(r.server)) return;
+            if (!connection.getServer().equals(r.server)) { r.failed++; return; }
             long exp=System.currentTimeMillis()+30000;
             Mac mac=Mac.getInstance("HmacSHA256");
             mac.init(new SecretKeySpec(((VelocityServer)proxy).getConfiguration().getForwardingSecret(),"HmacSHA256"));
             String sig=HexFormat.of().formatHex(mac.doFinal(("restartrelay:v1|"+p.getUniqueId()+"|"+exp).getBytes(UTF_8)));
             byte[] data=("{\"t\":\"hold\",\"exp\":"+exp+",\"sig\":\""+sig+"\"}").getBytes(UTF_8);
-            r.pending.put(p,data);
-            connection.sendPluginMessage(CHANNEL,data);
+            r.pending.put(p,new Request(data,System.nanoTime()));
+            if (!connection.sendPluginMessage(CHANNEL,data)) { r.pending.remove(p); r.failed++; }
         } catch(Exception | LinkageError ex) {
             r.pending.remove(p); r.failed++; log.warn("Could not prepare {}",p.getUsername(),ex);
         }
@@ -155,16 +187,19 @@ public final class Relay implements SimpleCommand {
         e.setResult(PluginMessageEvent.ForwardResult.handled());
         if (!(e.getSource() instanceof ServerConnection sc) || !(e.getTarget() instanceof ConnectedPlayer p)) return;
         Run r=runs.get(name(sc.getServer()));
-        if (r==null || r.returning || !Arrays.equals(r.pending.get(p),e.getData()) || r.pending.remove(p)==null) return;
+        if (r==null || r.returning) return;
+        Request request=r.pending.get(p);
+        if (request==null || !Arrays.equals(request.data(),e.getData()) || !r.pending.remove(p,request)) return;
         r.switching.add(p);
         var c=p.getConnection();
         c.eventLoop().execute(()->{
             try {
                 if (p.getCurrentServer().orElse(null)!=sc ||
                     !(c.getActiveSessionHandler() instanceof ClientPlaySessionHandler handler)) {
-                    r.switching.remove(p); return;
+                    synchronized(Relay.this) { if (r.switching.remove(p) && p.isActive()) r.failed++; }
+                    return;
                 }
-                handler.doSwitch().whenCompleteAsync((unused,error)->{
+                handler.doSwitch().orTimeout(15,TimeUnit.SECONDS).whenCompleteAsync((unused,error)->{
                     if (error!=null || !p.isActive() || runs.get(name(r.server))!=r) {
                         r.switching.remove(p);
                         if (p.isActive()) p.disconnect(Component.text(msg("error",name(r.server))));
@@ -258,7 +293,8 @@ public final class Relay implements SimpleCommand {
     }
     @Subscribe public void quit(DisconnectEvent e) {
         for (Run r:runs.values()) {
-            r.pending.remove(e.getPlayer()); r.switching.remove(e.getPlayer()); r.waiting.remove(e.getPlayer());
+            var p=e.getPlayer();
+            r.seen.remove(p); r.queued.remove(p); r.pending.remove(p); r.switching.remove(p); r.waiting.remove(p); r.connecting.remove(p);
         }
     }
     private synchronized void tick() {
@@ -270,15 +306,35 @@ public final class Relay implements SimpleCommand {
                 for (var p:r.switching) p.disconnect(Component.text(msg("error",id)));
                 log.warn("Timeout | {}",r.status()); continue;
             }
-            if (!r.pending.isEmpty() && (r.seconds()>=6 || r.returning)) {
-                r.failed+=r.pending.size(); r.pending.clear();
-                log.warn("Missing backend acknowledgements. Check plugin and forwarding settings | {}",r.status());
+            if (r.returning) {
+                r.queued.clear();
+                r.pending.clear();
+            } else {
+                long now=System.nanoTime();
+                int lost=0;
+                for (var entry:r.pending.entrySet()) {
+                    Request request=entry.getValue();
+                    if (now-request.sent()>=TimeUnit.SECONDS.toNanos(10)
+                            && r.pending.remove(entry.getKey(),request)) lost++;
+                }
+                if (lost>0) {
+                    r.failed+=lost;
+                    log.warn("Missing backend acknowledgements. Check plugin and forwarding settings | {}",r.status());
+                }
+                prepareBatch(r);
             }
             if (!r.returning && threshold>0 && !r.pinging) {
                 r.pinging=true;
                 r.server.ping().orTimeout(3,TimeUnit.SECONDS).whenComplete((reply,error)->{
-                    if (error!=null) { r.offline=true; r.healthy=0; }
-                    else if (r.offline && ++r.healthy>=threshold) r.returning=true;
+                    // A refused connection means the process is down. Silence can also be a long pause,
+                    // so it has to repeat before it counts as a restart.
+                    if (error==null) {
+                        r.silent=0;
+                        if (r.offline && ++r.healthy>=threshold) r.returning=true;
+                    } else {
+                        r.healthy=0;
+                        if (!(error instanceof TimeoutException) || ++r.silent>=3) r.offline=true;
+                    }
                     r.pinging=false;
                 });
             }
@@ -286,17 +342,21 @@ public final class Relay implements SimpleCommand {
                 for (int i=0;i<batch;i++) {
                     var p=r.waiting.poll();
                     if (p==null) break;
+                    r.connecting.add(p);
                     release(r,p);
                 }
-                if (r.switching.isEmpty() && r.waiting.isEmpty() && r.pending.isEmpty()) {
+                if (r.queued.isEmpty() && r.connecting.isEmpty() && r.switching.isEmpty() && r.waiting.isEmpty() && r.pending.isEmpty()) {
                     runs.remove(id,r); log.info("Released | {}",r.status());
                 }
-            } else if (!r.waiting.isEmpty()) {
+            }
+            // Large batches can take longer than the client read timeout.
+            // Keep the remaining queue alive until each individual transfer begins.
+            if (!r.waiting.isEmpty()) {
                 // Build one immutable NBT payload per backend, regardless of the number of viewers.
                 var screen=waitingScreen(r);
                 boolean keepAlive=++r.refreshTicks%5==0;
                 for (var p:r.waiting) p.getConnection().eventLoop().execute(()->{
-                    if (!r.returning && runs.get(id)==r && p.isActive()
+                    if (runs.get(id)==r && p.isActive() && !r.connecting.contains(p)
                             && p.getConnection().getState()==StateRegistry.CONFIG) {
                         if (keepAlive) p.sendKeepAlive();
                         show(p,screen);
@@ -307,16 +367,28 @@ public final class Relay implements SimpleCommand {
     }
     private void release(Run r,ConnectedPlayer p) {
         var c=p.getConnection();
-        c.eventLoop().execute(()->{
-            if (!p.isActive()) return;
-            show(p,r);
-            c.write(DialogClearPacket.INSTANCE);
-            p.createConnectionRequest(r.server).connect().orTimeout(15,TimeUnit.SECONDS).whenComplete((result,error)->{
-                if (error!=null || !result.isSuccessful()) {
-                    log.warn("Return failed for {} on {}",p.getUsername(),name(r.server));
-                    if (p.isActive() && p.getCurrentServer().isEmpty()) p.disconnect(Component.text(msg("error",name(r.server))));
+        try {
+            c.eventLoop().execute(()->{
+                if (!p.isActive()) { r.connecting.remove(p); return; }
+                try {
+                    show(p,r);
+                    c.write(DialogClearPacket.INSTANCE);
+                    p.createConnectionRequest(r.server).connect().orTimeout(RETURN_SECONDS,TimeUnit.SECONDS)
+                        .whenComplete((result,error)->complete(r,p,error==null && result!=null && result.isSuccessful()));
+                } catch (RuntimeException | LinkageError ex) {
+                    log.warn("Could not initiate return",ex);
+                    complete(r,p,false);
                 }
             });
-        });
+        } catch (RejectedExecutionException ex) { complete(r,p,false); }
+    }
+    private void complete(Run r,ConnectedPlayer p,boolean success) {
+        synchronized(this) {
+            if (!r.connecting.remove(p) || success) return;
+            r.failed++;
+        }
+        log.warn("Return failed for {} on {}",p.getUsername(),name(r.server));
+        if (p.isActive() && p.getCurrentServer().isEmpty())
+            p.disconnect(Component.text(msg("error",name(r.server))));
     }
 }

@@ -1,0 +1,57 @@
+{
+  "version": 775,
+  "game": {
+    "CLIENTBOUND": {
+      "CHUNK_BATCH_FINISHED": 11,
+      "DISCONNECT": 32,
+      "KEEP_ALIVE": 44,
+      "LOGIN": 49,
+      "OPEN_SCREEN": 59,
+      "PING": 61,
+      "PLAYER_POSITION": 72,
+      "START_CONFIGURATION": 118,
+      "CLEAR_DIALOG": 139,
+      "SHOW_DIALOG": 140
+    },
+    "SERVERBOUND": {
+      "ACCEPT_TELEPORTATION": 0,
+      "CHAT_COMMAND": 7,
+      "CHAT": 9,
+      "CHUNK_BATCH_RECEIVED": 11,
+      "CONFIGURATION_ACKNOWLEDGED": 16,
+      "KEEP_ALIVE": 28,
+      "PLAYER_LOADED": 44,
+      "PONG": 45
+    }
+  },
+  "configuration": {
+    "CLIENTBOUND": {
+      "DISCONNECT": 2,
+      "FINISH_CONFIGURATION": 3,
+      "KEEP_ALIVE": 4,
+      "PING": 5,
+      "SELECT_KNOWN_PACKS": 14,
+      "CLEAR_DIALOG": 17,
+      "SHOW_DIALOG": 18
+    },
+    "SERVERBOUND": {
+      "FINISH_CONFIGURATION": 3,
+      "KEEP_ALIVE": 4,
+      "PONG": 5,
+      "SELECT_KNOWN_PACKS": 7
+    }
+  },
+  "login": {
+    "CLIENTBOUND": {
+      "LOGIN_DISCONNECT": 0,
+      "HELLO": 1,
+      "LOGIN_FINISHED": 2,
+      "LOGIN_COMPRESSION": 3
+    },
+    "SERVERBOUND": {
+      "HELLO": 0,
+      "KEY": 1,
+      "LOGIN_ACKNOWLEDGED": 3
+    }
+  }
+}

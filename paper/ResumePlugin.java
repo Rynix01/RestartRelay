@@ -77,10 +77,24 @@ public final class ResumePlugin extends JavaPlugin implements Listener, PluginMe
     private boolean forceLocation;
     private Set<String> allowed = Set.of();
     private boolean warnedSecret;
+    private org.bukkit.plugin.Plugin authMe;
+    private java.lang.reflect.Method authenticated;
+    private Object authApi;
 
     @Override
     public void onEnable() {
         saveDefaultConfig();
+        authMe = Bukkit.getPluginManager().getPlugin("AuthMe");
+        if (authMe != null) {
+            try {
+                Class<?> api = Class.forName("fr.xephi.authme.api.v3.AuthMeApi", true, authMe.getClass().getClassLoader());
+                authApi = api.getMethod("getInstance").invoke(null);
+                authenticated = api.getMethod("isAuthenticated", Player.class);
+                getLogger().info("AuthMe detected. Waiting for authentication before restoring views.");
+            } catch (ReflectiveOperationException | LinkageError ex) {
+                getLogger().log(Level.WARNING, "AuthMe API unavailable, view and location recovery disabled", ex);
+            }
+        }
         ttlMs = Math.max(1, getConfig().getInt("expiry-minutes", 30)) * 60_000L;
         hideMessages = getConfig().getBoolean("hide-messages", true);
         reopenMenus = getConfig().getBoolean("restore-views", true);
@@ -153,6 +167,9 @@ public final class ResumePlugin extends JavaPlugin implements Listener, PluginMe
         } else {
             held.remove(p.getUniqueId());
         }
+        // Oyuncu kendi envanterindeyken bağlantı koparsa oyun, imleçteki ve 2x2 üretim alanındaki eşyayı yere atar.
+        // Ekranı bağlantı kopmadan kapatmak onu envantere geri koyar.
+        p.closeInventory();
         p.sendPluginMessage(this, CHANNEL, data);
     }
 
@@ -198,7 +215,7 @@ public final class ResumePlugin extends JavaPlugin implements Listener, PluginMe
             return;
         }
         UUID id = p.getUniqueId();
-        if (e.getInventory().getType() == InventoryType.ENDER_CHEST) {
+        if (e.getInventory().getType() == InventoryType.ENDER_CHEST && e.getInventory().equals(p.getEnderChest())) {
             open.put(id, new Open(null, null, true));
             return;
         }
@@ -267,18 +284,33 @@ public final class ResumePlugin extends JavaPlugin implements Listener, PluginMe
             e.joinMessage(null);
         }
         // Diğer eklentilerin giriş işleri ve client'ın dünyayı yüklemesi bitsin diye biraz sonra.
-        p.getScheduler().runDelayed(this, t -> restore(p, s), null, 8L);
+        p.getScheduler().runDelayed(this, t -> restore(p, s, 0), null, 8L);
     }
 
-    private void restore(Player p, Snapshot s) {
-        if (!p.isOnline()) {
+    private boolean authenticated(Player p) {
+        if (authMe == null) return true;
+        if (!authMe.isEnabled() || authenticated == null || authApi == null) return false;
+        try {
+            return Boolean.TRUE.equals(authenticated.invoke(authApi, p));
+        } catch (ReflectiveOperationException | RuntimeException ex) {
+            return false;
+        }
+    }
+
+    private void restore(Player p, Snapshot s, int attempts) {
+        if (!p.isOnline() || p.isDead() || System.currentTimeMillis() - s.time() > ttlMs) return;
+        if (!authenticated(p)) {
+            if (attempts < 120 && authApi != null && authMe.isEnabled())
+                p.getScheduler().runDelayed(this, t -> restore(p, s, attempts + 1), null, 20L);
             return;
         }
         if (forceLocation) {
             World w = Bukkit.getWorld(s.world());
             Location now = p.getLocation();
             if (w != null && (!w.equals(now.getWorld()) || now.distanceSquared(new Location(w, s.x(), s.y(), s.z())) > 4)) {
-                p.teleportAsync(new Location(w, s.x(), s.y(), s.z(), s.yaw(), s.pitch())).thenRun(() -> p.getScheduler().runDelayed(this, t -> reopen(p, s), null, 2L));
+                p.teleportAsync(new Location(w, s.x(), s.y(), s.z(), s.yaw(), s.pitch())).thenAccept(ok -> {
+                    if (ok) p.getScheduler().runDelayed(this, t -> reopen(p, s), null, 2L);
+                });
                 return;
             }
         }
@@ -286,7 +318,7 @@ public final class ResumePlugin extends JavaPlugin implements Listener, PluginMe
     }
 
     private void reopen(Player p, Snapshot s) {
-        if (!reopenMenus || !p.isOnline() || p.isDead() || p.getOpenInventory().getType() != InventoryType.CRAFTING) {
+        if (!reopenMenus || !p.isOnline() || p.isDead() || !authenticated(p) || p.getOpenInventory().getType() != InventoryType.CRAFTING) {
             return;
         }
         try {

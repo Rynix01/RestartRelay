@@ -11,7 +11,10 @@ for mod,cp in [('Paper',list(Path(sys.argv[2]).resolve().rglob('*.jar'))),('Velo
   f=Path(d)/'args'
   f.write_text('\n'.join('"'+a.replace('\\','/')+'"' for a in args))
   subprocess.run(['javac','@'+str(f)],check=True)
-  with zipfile.ZipFile(dist/f'RestartRelay-{mod}.jar','w',8) as z:
-   for p in Path(d).rglob('*.class'): z.write(p,p.relative_to(d).as_posix())
-   for p in src.iterdir():
-    if p.suffix in ['.json','.yml','.properties']:z.write(p,p.name)
+  files={p.relative_to(d).as_posix():p for p in Path(d).rglob('*.class')}
+  files|={p.name:p for p in src.iterdir() if p.suffix in ['.json','.yml','.properties']}
+  # Sorted entries with a fixed date: the same source and JDK give the same SHA-256.
+  with zipfile.ZipFile(dist/f'RestartRelay-{mod}.jar','w') as z:
+   for name in sorted(files):
+    info=zipfile.ZipInfo(name,(2026,1,1,0,0,0));info.compress_type=8;info.create_system=3
+    z.writestr(info,files[name].read_bytes())
